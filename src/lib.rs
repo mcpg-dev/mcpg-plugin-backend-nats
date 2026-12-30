@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
 use mcpg_plugin_protocol::credential::{CredRef, cred_tokens, substitute_cred_tokens};
-use mcpg_plugin_protocol::redact::redact_url_password;
+use mcpg_plugin_protocol::redact::{REDACTED, redact_url_password};
 use mcpg_plugin_protocol::{
     BackendError, BackendPlugin, BackendRequest, BackendResponse, PluginManifest, WatchError,
     WatchEvent, WatchEventSink, WatchHandle, WatchStrategyPlugin, firstparty_manifest,
@@ -81,6 +81,17 @@ pub const BINDING_DESCRIPTOR_YAML: &str = include_str!("../plugin.yaml");
 // Client construction
 // ---------------------------------------------------------------------------
 
+/// `url` without its sign-in. When an `@` is still there, a password that is
+/// not encoded ended the authority: nothing is shown.
+fn shown_server(url: &str) -> String {
+    let shown = redact_url_password(url);
+    if shown.contains('@') {
+        REDACTED.to_owned()
+    } else {
+        shown
+    }
+}
+
 /// Connect to a NATS server using the given URL and optional credentials
 /// file path. Returns a shared client handle both plugin types can reuse.
 pub async fn connect(url: &str, credentials_path: Option<&str>) -> Result<Arc<async_nats::Client>> {
@@ -95,9 +106,9 @@ pub async fn connect(url: &str, credentials_path: Option<&str>) -> Result<Arc<as
     let client = options
         .connect(url)
         .await
-        .with_context(|| format!("failed to connect to NATS at {}", redact_url_password(url)))?;
+        .with_context(|| format!("failed to connect to NATS at {}", shown_server(url)))?;
 
-    info!(url = %redact_url_password(url), "mcpg-plugin-backend-nats: connected to NATS");
+    info!(url = %shown_server(url), "mcpg-plugin-backend-nats: connected to NATS");
     Ok(Arc::new(client))
 }
 
@@ -286,7 +297,7 @@ impl NatsBackendPlugin {
         let client = connect(url, self.conn_creds.as_deref())
             .await
             .map_err(|e| BackendError::Transport {
-                message: format!("connecting to NATS at {}: {e}", redact_url_password(url)),
+                message: format!("connecting to NATS at {}: {e}", shown_server(url)),
             })?;
         let mut guard = self.shared_client.lock().await;
         // Double-check: another caller may have connected while we awaited.
@@ -378,7 +389,7 @@ impl BackendPlugin for NatsBackendPlugin {
             connect(url, parsed.credentials_path.as_deref())
                 .await
                 .map_err(|e| BackendError::Transport {
-                    message: format!("connecting to NATS at {}: {e}", redact_url_password(url)),
+                    message: format!("connecting to NATS at {}: {e}", shown_server(url)),
                 })?
         } else {
             self.shared_client().await?
@@ -851,7 +862,7 @@ async fn build_nats_client(
     let client = options
         .connect(url)
         .await
-        .with_context(|| format!("connecting to NATS at {}", redact_url_password(url)))?;
+        .with_context(|| format!("connecting to NATS at {}", shown_server(url)))?;
     Ok(Arc::new(client))
 }
 
@@ -969,7 +980,7 @@ impl NatsWatchPlugin {
         let client = connect(url, self.conn_creds.as_deref())
             .await
             .map_err(|e| WatchError::Subscribe {
-                message: format!("connecting to NATS at {}: {e}", redact_url_password(url)),
+                message: format!("connecting to NATS at {}: {e}", shown_server(url)),
             })?;
         let mut guard = self.client.lock().await;
         if let Some(c) = guard.as_ref() {
@@ -1350,6 +1361,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shown_server_has_no_sign_in() {
+        for (url, shown) in [
+            ("nats://u:pw@h:4222", "nats://h:4222"),
+            ("nats://u:p@w@h:4222", "nats://h:4222"),
+            ("nats://u:p/w@h:4222", REDACTED),
+            ("nats://u:p?w@h:4222", REDACTED),
+            ("nats://u:p#w@h:4222", REDACTED),
+            ("u:pw@h:4222", REDACTED),
+            ("h:4222", "h:4222"),
+        ] {
+            assert_eq!(shown_server(url), shown, "{url}");
+        }
+    }
+
+    #[test]
     fn a_tls_configuration_can_be_built_once_the_plugin_is_made() {
         // SAFETY: `stub_host_ref` returns a process-static no-op host ref.
         #[allow(unsafe_code)]
@@ -1472,7 +1498,19 @@ mod tests {
         {
             Ok(child) => child,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipped: nats-server not available as `{bin}`");
+                // A sandboxed runner declares the server as an input, so there
+                // a missing one is a failure. The skip line goes past
+                // libtest's capture, so a passing run shows it.
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "this runner stages no nats-server at `{bin}`"
+                );
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "SKIPPED {}: no `{bin}`",
+                    std::thread::current().name().unwrap_or("a test")
+                );
                 return None;
             }
             Err(e) => panic!("failed to start nats-server: {e}"),
